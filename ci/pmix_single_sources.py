@@ -11,8 +11,24 @@ import subprocess
 import sys
 
 URLS = {'prrte': 'https://github.com/openpmix/prrte.git'}
-TARBALL = 'libevent-2.1.12-stable.tar.gz'
-LIBEVENT_URL = 'https://github.com/libevent/libevent/releases/download/release-2.1.12-stable/' + TARBALL
+LIBEVENT_VERSION = '2.1.13'
+TARBALL = 'libevent-{}-stable.tar.gz'.format(LIBEVENT_VERSION)
+LIBEVENT_SHA256 = 'f7e9383b8c0baa81b687e5b5eecc01beefaf1b19b64151d95ed61647fe7a315c'
+LIBEVENT_SOURCE_DIR = '/lustre/orion/gen243/world-shared/kbadami/openpmix-ci/sources'
+
+
+def copy_libevent(source, destination):
+    archive = destination / TARBALL
+    # Verify the exact bytes that the build will unpack.
+    data = (source / TARBALL).read_bytes()
+    if hashlib.sha256(data).hexdigest() != LIBEVENT_SHA256:
+        raise ValueError('libevent archive checksum mismatch: ' + str(source / TARBALL))
+    archive.write_bytes(data)
+
+
+def stage_libevent(destination, env):
+    source = Path(env.get('PMIX_LIBEVENT_SOURCE_DIR', LIBEVENT_SOURCE_DIR))
+    copy_libevent(source, destination)
 
 
 def pins(env):
@@ -74,10 +90,8 @@ def prepare(root, env):
             bounded(['git', '-C', str(path), 'checkout', '--detach', identity[kind]], log, 60)
             bounded(['git', '-C', str(path), 'submodule', 'update', '--init', '--recursive'], log)
             checked_tree(path, kind, identity[kind])
-        bounded(['wget', '--timeout=20', '--tries=2', '-O', str(root / TARBALL),
-                 LIBEVENT_URL], log, 180)
-        bounded(['tar', 'tzf', str(root / TARBALL)], log, 30)
-        identity['libevent_sha256'] = hashlib.sha256((root / TARBALL).read_bytes()).hexdigest()
+        stage_libevent(root, env)
+        identity['libevent_sha256'] = LIBEVENT_SHA256
         identity['prrte_branch_commit'] = git(root / 'prrte-git', 'rev-parse',
                                              'origin/' + identity['branch'])
         (root / 'manifest.json').write_text(json.dumps(identity, indent=2) + '\n')
@@ -99,10 +113,9 @@ def consume(kind, root, destination, env):
     if any(recorded.get(k) != v for k, v in expected.items()):
         raise ValueError('offline source pins do not match this run')
     if kind == 'libevent':
-        archive = root / TARBALL
-        if archive.is_symlink() or hashlib.sha256(archive.read_bytes()).hexdigest() != recorded['libevent_sha256']:
-            raise ValueError('libevent archive checksum mismatch')
-        shutil.copyfile(str(archive), str(destination / TARBALL))
+        if (root / TARBALL).is_symlink() or recorded.get('libevent_sha256') != LIBEVENT_SHA256:
+            raise ValueError('invalid offline libevent archive or manifest')
+        copy_libevent(root, destination)
     elif kind == 'prrte':
         tree = root / (kind + '-git')
         checked_tree(tree, kind, expected[kind])
@@ -121,10 +134,12 @@ def main():
     try:
         if len(sys.argv) == 3 and sys.argv[1] == 'prepare':
             prepare(Path(sys.argv[2]), os.environ)
+        elif sys.argv[1:] == ['stage-libevent']:
+            stage_libevent(Path.cwd(), os.environ)
         elif len(sys.argv) == 4 and sys.argv[1] == 'use':
             consume(sys.argv[2], Path(sys.argv[3]), Path.cwd(), os.environ)
         else:
-            raise ValueError('usage: pmix_single_sources.py prepare ROOT | use KIND ROOT')
+            raise ValueError('usage: pmix_single_sources.py prepare ROOT | stage-libevent | use KIND ROOT')
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
         print('Single-allocation source error: ' + str(error), file=sys.stderr)
         return 1
