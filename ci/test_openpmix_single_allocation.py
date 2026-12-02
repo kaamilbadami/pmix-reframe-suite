@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 import cleanup_openpmix_allocation as cleanup
@@ -272,12 +273,13 @@ class GuardTests(unittest.TestCase):
             import hashlib
             manifest['libevent_sha256'] = hashlib.sha256(archive.read_bytes()).hexdigest()
             (root / 'manifest.json').write_text(json.dumps(manifest))
-            sources.consume('libevent', root, destination, env)
-            archive.write_bytes(b'changed')
-            with self.assertRaises(ValueError):
+            with mock.patch.object(sources, 'LIBEVENT_SHA256', manifest['libevent_sha256']):
                 sources.consume('libevent', root, destination, env)
-            with self.assertRaises(ValueError):
-                sources.consume('libevent', root, destination, {**env, 'PMIX_COMMIT': 'a' * 40})
+                archive.write_bytes(b'changed')
+                with self.assertRaises(ValueError):
+                    sources.consume('libevent', root, destination, env)
+                with self.assertRaises(ValueError):
+                    sources.consume('libevent', root, destination, {**env, 'PMIX_COMMIT': 'a' * 40})
 
 
 if __name__ == '__main__':

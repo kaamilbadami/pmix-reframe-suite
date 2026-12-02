@@ -4,13 +4,15 @@
 
 import os
 import shlex
+import sys
 import reframe as rfm
 import reframe.utility.sanity as sn
 
+from ci.pmix_single_sources import LIBEVENT_VERSION, TARBALL
+
 class fetch_libevent(rfm.RunOnlyRegressionTest):
     descr = "Fetch libevent"
-    version = variable(str,value= '2.1.12')
-    executable = 'wget'
+    version = variable(str, value=LIBEVENT_VERSION)
     local = True
 
     @sanity_function
@@ -19,16 +21,17 @@ class fetch_libevent(rfm.RunOnlyRegressionTest):
 
     @run_before('run')
     def prepare_download(self):
+        if self.version != LIBEVENT_VERSION:
+            raise ValueError(f'Unsupported libevent version: {self.version}')
+        helper = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              'ci', 'pmix_single_sources.py')
         offline = os.environ.get('PMIX_SINGLE_OFFLINE_SOURCES', '')
+        self.executable = shlex.quote(os.environ.get('PMIX_PYTHON', sys.executable))
+        self.executable_opts = [shlex.quote(helper), 'stage-libevent']
         if offline:
-            helper = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                  'ci', 'pmix_single_sources.py')
-            self.executable = os.environ['PMIX_PYTHON']
             self.executable_opts = [shlex.quote(helper), 'use', 'libevent', shlex.quote(offline)]
-            return
-        self.url = f"https://github.com/libevent/libevent/releases/download/release-{self.version}-stable/libevent-{self.version}-stable.tar.gz"
-        self.executable_opts = [f"{self.url}"]
-        
+
+
 class build_libevent(rfm.CompileOnlyRegressionTest):
     descr = 'Build libevent'
     build_system = 'Autotools'
@@ -37,8 +40,8 @@ class build_libevent(rfm.CompileOnlyRegressionTest):
     @run_before('compile')
     def prepare_build(self):
         self.build_system.config_opts = [f"--prefix={self.stagedir}"]
-        tarball = f"libevent-{self.libevent.version}-stable.tar.gz"
-        self.build_prefix = ".".join(tarball.split(".")[:3])
+        tarball = TARBALL
+        self.build_prefix = os.path.splitext(os.path.splitext(tarball)[0])[0]
         fullpath = os.path.join(self.libevent.stagedir, tarball)
         self.prebuild_cmds = [
             f'cp {fullpath} {self.stagedir}',
