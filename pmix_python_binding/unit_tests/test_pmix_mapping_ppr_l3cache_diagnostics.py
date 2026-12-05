@@ -57,7 +57,7 @@ def topology_command(proof_directory):
 
     return eval(
         compile(ast.Expression(assignment.value), str(WORKLOAD), "eval"),
-        {"proof_directory_shell": shlex.quote(str(proof_directory))}
+        {"proof_directory_shell": shlex.quote(str(proof_directory)), "os": os}
     )
 
 
