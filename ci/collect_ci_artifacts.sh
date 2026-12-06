@@ -1,7 +1,7 @@
 #!/bin/bash
 set -eu
 
-artifact_dir=ci-artifacts
+artifact_dir="$PWD/ci-artifacts"
 rm -rf -- "$artifact_dir"
 mkdir -p -- "$artifact_dir"
 
@@ -15,6 +15,9 @@ if [[ -f .ci-state/pmix-decision.env ]]; then
 fi
 printf 'PMIx CI artifacts\nPipeline execution: %s\n' "$pipeline_execution" \
     > "$artifact_dir/artifact-summary.txt"
+
+[[ -d ${1:-.} ]] || exit 0
+cd -- "${1:-.}"
 
 for path in output perflogs reports; do
     [[ -e $path || -L $path ]] || continue

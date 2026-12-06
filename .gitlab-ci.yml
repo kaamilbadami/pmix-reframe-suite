@@ -908,7 +908,18 @@ pmix-python-suite:
 
     - |
       decision_file=".ci-state/pmix-decision.env"
-      bash ci/should_run_pmix_suite.sh "$decision_file"
+      if [[ ${PMIX_REPLAY_COMMIT+x} || ${PRRTE_REPLAY_COMMIT+x} ]]; then
+          if [[ ! ${PMIX_REPLAY_COMMIT:-} =~ ^[0-9a-f]{40}$ ||
+                ! ${PRRTE_REPLAY_COMMIT:-} =~ ^[0-9a-f]{40}$ ]]; then
+              printf '%s\n' 'Set both PMIX_REPLAY_COMMIT and PRRTE_REPLAY_COMMIT to full lowercase commit SHAs.' >&2
+              exit 2
+          fi
+          mkdir -p -- "$(dirname -- "$decision_file")"
+          printf 'PMIX_COMMIT=%s\nPMIX_RUN_SUITE=1\nPMIX_RUN_REASON=%q\n' \
+              "$PMIX_REPLAY_COMMIT" 'exact replay' > "$decision_file"
+      else
+          bash ci/should_run_pmix_suite.sh "$decision_file"
+      fi
       source "$decision_file"
 
       if [[ "$PMIX_RUN_SUITE" == 0 ]]; then
@@ -936,7 +947,27 @@ pmix-python-suite:
       "${PMIX_PYTHON}" -c 'import Cython; print("Cython", Cython.__version__)'
       "${RFM_BIN}" --version
 
-      bash ci/run_exact_pmix_commit.sh
+      export PMIX_JOB_ROOT="$CI_PROJECT_DIR/.ci-work/$CI_JOB_ID"
+      export PMIX_RFM_PREFIX="$PMIX_JOB_ROOT/reframe"
+      export PMIX_RFM_REPORT_FILE="$PMIX_RFM_PREFIX/run-report.json"
+      export PRRTE_BRANCH=master
+
+      if [[ ${PMIX_REPLAY_COMMIT+x} ]]; then
+          export PRRTE_COMMIT="$PRRTE_REPLAY_COMMIT"
+          bash ci/run_exact_pmix_commit.sh
+      else
+          state_file=${PMIX_SCHEDULED_STATE_FILE:-${PMIX_AUTHORITATIVE_STATE_FILE:?PMIX_AUTHORITATIVE_STATE_FILE is required}}
+          pin_file="$state_file.prrte.json"
+          if [[ ! -e "$pin_file" && ! -L "$pin_file" ]]; then
+              pin_file=ci/prrte_pin_seed.json
+          fi
+          PRRTE_COMMIT=$(PYTHONPATH=ci python3 -c \
+              'import sys; from pathlib import Path; from prrte_pin import load; print(load(Path(sys.argv[1]))["prrte_commit"])' \
+              "$pin_file")
+          export PRRTE_COMMIT
+          printf 'Manual PRRTE pin: %s (%s)\n' "$PRRTE_COMMIT" "$pin_file"
+          python3 ci/run_pmix_with_prrte_fallback.py
+      fi
 
   after_script:
     - |
@@ -971,7 +1002,10 @@ pmix-python-suite:
           printf 'warning: could not report final status to GitHub\n' >&2
       fi
 
-      if ! ci/collect_ci_artifacts.sh; then
+      if ! python3 ci/cleanup_pmix_slurm_jobs.py; then
+          printf 'warning: inspect Slurm cleanup errors above\n' >&2
+      fi
+      if ! ci/collect_ci_artifacts.sh ".ci-work/$CI_JOB_ID/reframe"; then
           printf 'warning: could not collect CI artifacts\n' >&2
       fi
 
@@ -980,6 +1014,12 @@ pmix-python-suite:
     expire_in: 14 days
     paths:
       - ci-artifacts/
+      - .ci-work/$CI_JOB_ID/prrte-policy.json
+      - .ci-work/$CI_JOB_ID/prrte-attempts/
+      - .ci-work/$CI_JOB_ID/reframe/run-report.json
+      - .ci-work/$CI_JOB_ID/reframe/run-console.log
+      - .ci-work/$CI_JOB_ID/reframe/stage/**/rfm_build.*
+      - ci-results/slurm-cleanup-$CI_JOB_ID.json
 
 # One-time recovery for seven verified leftovers from timed-out CI job 239019.
 cleanup-pmix-leftovers-239019:

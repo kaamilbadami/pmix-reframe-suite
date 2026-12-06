@@ -234,9 +234,12 @@ for forbidden in (
     "LAST_SUCCESS_EPOCH=%s",
 ):
     check(forbidden not in suite_script, "ordinary web suite still writes production state")
-check("PMIX_AUTHORITATIVE_STATE_FILE" not in suite_script,
-      "ordinary web suite references authoritative scheduled state")
-passed("ordinary web suite cannot write authoritative scheduled state")
+for expected in ("PMIX_REPLAY_COMMIT", "PRRTE_REPLAY_COMMIT", "from prrte_pin import load",
+                 "ci/prrte_pin_seed.json", "ci/run_pmix_with_prrte_fallback.py"):
+    check(expected in suite_script, f"ordinary web suite is missing {expected}")
+for forbidden in ("python3 ci/prrte_pin.py ", "python3 ci/apply_reconciled_pmix_state.py ", "prepare("):
+    check(forbidden not in suite_script, "ordinary web suite can mutate scheduled state")
+passed("ordinary web suite can read the scheduled pin and replay exact commits")
 
 pilot_generate = parent["generate-pmix-child-pipeline-pilot"]
 pilot_collect = parent["collect-reconcile-pmix-child-pipeline-pilot"]
