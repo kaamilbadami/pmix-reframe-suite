@@ -466,6 +466,7 @@ pr_metadata_pilot_exclusion = {
 assert generation["rules"] == pilot_rules
 assert trigger["rules"] == pilot_rules
 assert suite["rules"] == [
+    {"if": '$PRRTE_CI_PILOT == "1"', "when": "never"},
     {"if": '$PMIX_RECOVER_CHECKPOINT_20261117 == "1"', "when": "never"},
     {"if": '$OPENPMIX_FIXED_DIAGNOSTIC == "1"', "when": "never"},
     {"if": '$OPENPMIX_PR_BASELINE == "1"', "when": "never"},
