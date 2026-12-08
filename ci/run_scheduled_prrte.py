@@ -10,13 +10,13 @@ import sys
 from apply_reconciled_pmix_state import ensure_no_symlink_components, fsync_directory, locked_state, read_regular_file
 from collect_pmix_child_results import atomic_write
 
-PMIX = "3b2cedde4d2c796b3a2e99452f9d8d8fc82e2b3b"
+PMIX = "9dc9c8d6af6cb643e69310669aa5a82fe087a18b"
 BASELINE = {
     "schema_version": 1,
     "pmix_commit": PMIX,
-    "prrte_commit": "f684f116a2ae797923364a1274871ad2dd9691f7",
-    "suite_commit": "8e993c717c60fd225c60ec53abdc41f748c1c76f",
-    "job_id": "264877",
+    "prrte_commit": "26f665c184be978b7ba2e62a03c2250d4e27e8a9",
+    "suite_commit": "6d60495469844b3e0b6a6bf2b43cc628b1388438",
+    "job_id": "264887",
 }
 SHA = re.compile(r"[0-9a-f]{40}")
 UPSTREAM = "https://github.com/openpmix/prrte.git"
