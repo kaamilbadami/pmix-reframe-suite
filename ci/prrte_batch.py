@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 from apply_reconciled_pmix_state import ValidationError, fsync_directory, locked_state, read_regular_file
+from collect_pmix_child_results import atomic_write
 from run_scheduled_prrte import PMIX, SHA, STATE, discover, execute_candidate, read_checkpoint, write_json
 
 SETUP = """set -euo pipefail
@@ -64,7 +65,7 @@ def render(manifest):
         "stage": "apply", "extends": ".frontier-shell-runner", "when": "always",
         "dependencies": jobs,
         "script": ["python3 ci/prrte_batch.py apply " + payload],
-        "artifacts": {"when": "always", "expire_in": "14 days", "paths": ["prrte-batch-summary.json"]},
+        "artifacts": {"when": "always", "expire_in": "14 days", "paths": ["prrte-batch-summary.json", "latest-summary.txt"]},
     }
     return pipeline
 
@@ -92,6 +93,33 @@ def test_commit(sha, suite):
                             job_id=env["CI_JOB_ID"], pipeline_id=env["CI_PIPELINE_ID"],
                             exit_code=code))
     return code if code >= 0 else 128 - code
+
+
+def publish_report(summary, report, pipeline_url):
+    results = report["results"]
+    counts = {status: sum(item["status"] == status for item in results)
+              for status in ("passed", "failed", "incomplete")}
+    labels = {"up_to_date": "No new commits to test.",
+              "passed": "All tested commits passed",
+              "blocked": "Blocked",
+              "stale": "Checkpoint changed after discovery"}
+    lines = ["PRRTE testing status", "", "Result: " + labels[report["status"]]]
+    if results:
+        lines.append("Commits: {passed} passed / {failed} failed / {incomplete} incomplete".format(**counts))
+    else:
+        lines += ["", "No tests ran during this check."]
+    if pipeline_url:
+        lines.append("Pipeline: " + pipeline_url)
+    if report["blocker"]:
+        lines.append("First blocker: " + report["blocker"])
+    lines += ["", "Last known good commit:", report["checkpoint"],
+              "OpenPMIx pin: " + report["pmix_commit"]]
+    affected = [item for item in results if item["status"] != "passed"]
+    if affected:
+        lines += ["", "Failed or incomplete commits"]
+        lines += ["{}: {}".format(item["prrte_commit"], item["status"]) for item in affected]
+    write_json(summary, report)
+    atomic_write(summary.with_name("latest-summary.txt"), ("\n".join(lines) + "\n").encode())
 
 
 def apply(manifest, env, state=STATE, results=Path("ci-prrte-results"),
@@ -132,14 +160,14 @@ def apply(manifest, env, state=STATE, results=Path("ci-prrte-results"),
         current = read_checkpoint(state)
         if current != baseline:
             report.update(status="stale", checkpoint=current["prrte_commit"])
-            write_json(summary, report)
+            publish_report(summary, report, env.get("CI_PIPELINE_URL"))
             print("PRRTE checkpoint changed after discovery", file=sys.stderr)
             return 1
         if proposed != baseline:
             write_json(state, proposed)
             fsync_directory(state.parent)
     report["status"] = "blocked" if blocker else "passed" if statuses else "up_to_date"
-    write_json(summary, report)
+    publish_report(summary, report, env.get("CI_PIPELINE_URL"))
     print(json.dumps(report, indent=2))
     return int(blocker is not None)
 

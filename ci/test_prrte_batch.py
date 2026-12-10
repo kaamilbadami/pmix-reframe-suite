@@ -42,6 +42,10 @@ class BatchTest(unittest.TestCase):
         self.assertEqual(self.apply(), 1)
         self.assertEqual(json.loads(self.state.read_text())["prrte_commit"], self.first)
         self.assertEqual(json.loads(self.summary.read_text())["blocker"], self.middle)
+        report = (self.root / "latest-summary.txt").read_text()
+        self.assertIn("Commits: 2 passed / 1 failed / 0 incomplete", report)
+        self.assertIn("First blocker: " + self.middle, report)
+        self.assertIn("Last known good commit:\n" + self.first, report)
 
     def test_missing_or_wrong_pipeline_record_cannot_advance(self):
         self.result(self.first, 0, pipeline="999")
@@ -65,6 +69,7 @@ class BatchTest(unittest.TestCase):
         self.manifest["commits"] = []
         self.assertEqual(self.apply(), 0)
         self.assertFalse(self.state.exists())
+        self.assertIn("No tests ran during this check.", (self.root / "latest-summary.txt").read_text())
 
 
 if __name__ == "__main__":
