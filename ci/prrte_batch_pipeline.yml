@@ -1,0 +1,35 @@
+stages:
+  - generate
+  - trigger
+
+include:
+  - project: ci/resources/templates
+    ref: main
+    file:
+      - /runners.yml
+
+variables:
+  OLCF_SERVICE_ACCOUNT: "gen243_auser"
+  FF_GIT_URLS_WITHOUT_TOKENS: "1"
+
+generate-prrte-batch:
+  stage: generate
+  extends: .frontier-shell-runner
+  timeout: 10m
+  script:
+    - python3 ci/prrte_batch.py generate ci-prrte-batch
+  artifacts:
+    expire_in: 14 days
+    paths:
+      - ci-prrte-batch/manifest.json
+      - ci-prrte-batch/pipeline.yml
+
+trigger-prrte-tests:
+  stage: trigger
+  trigger:
+    include:
+      - artifact: ci-prrte-batch/pipeline.yml
+        job: generate-prrte-batch
+    strategy: mirror
+    forward:
+      pipeline_variables: false

@@ -896,6 +896,19 @@ prrte-ci-pilot:
       - .ci-work/$CI_JOB_ID/reframe/stage/**/prrte-source.env
       - ci-results/slurm-cleanup-$CI_JOB_ID.json
 
+run-prrte-scheduled-batch:
+  stage: pilot-trigger
+  resource_group: prrte-scheduled-batch
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $PRRTE_CI_SCHEDULE == "1" && $PRRTE_CI_MULTI_COMMIT == "1"'
+    - when: never
+  trigger:
+    include:
+      - local: ci/prrte_batch_pipeline.yml
+    strategy: mirror
+    forward:
+      pipeline_variables: false
+
 prrte-ci-scheduled:
   stage: test
   extends:
@@ -903,6 +916,8 @@ prrte-ci-scheduled:
   timeout: 2h
   resource_group: pmix-python-suite-frontier
   rules:
+    - if: '$PRRTE_CI_MULTI_COMMIT == "1"'
+      when: never
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $PRRTE_CI_SCHEDULE == "1"'
     - when: never
   script:

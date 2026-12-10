@@ -55,6 +55,15 @@ def execute_candidate(argv, env):
     return subprocess.call(argv, env=dict(env, PMIX_PYTHON=python, RFM_BIN=str(venv / "reframe")))
 
 
+def read_checkpoint(state):
+    checkpoint = json.loads(read_regular_file(state).decode()) if state.exists() else BASELINE
+    if (checkpoint.get("schema_version") != 1 or checkpoint.get("pmix_commit") != PMIX
+            or not SHA.fullmatch(checkpoint.get("prrte_commit", ""))
+            or not SHA.fullmatch(checkpoint.get("suite_commit", ""))):
+        raise ValueError("invalid PRRTE checkpoint or different OpenPMIx baseline")
+    return checkpoint
+
+
 def run(env, state=STATE, find=discover, execute=execute_candidate):
     root = Path(env["PMIX_JOB_ROOT"])
     suite = env["CI_COMMIT_SHA"]
@@ -62,11 +71,7 @@ def run(env, state=STATE, find=discover, execute=execute_candidate):
         raise ValueError("invalid suite revision")
     state = ensure_no_symlink_components(state)
     with locked_state(state):
-        checkpoint = json.loads(read_regular_file(state).decode()) if state.exists() else BASELINE
-        if (checkpoint.get("schema_version") != 1 or checkpoint.get("pmix_commit") != PMIX
-                or not SHA.fullmatch(checkpoint.get("prrte_commit", ""))
-                or not SHA.fullmatch(checkpoint.get("suite_commit", ""))):
-            raise ValueError("invalid PRRTE checkpoint or different OpenPMIx baseline")
+        checkpoint = read_checkpoint(state)
 
         previous = checkpoint["prrte_commit"]
         head, commits = find(root / "prrte-discovery.git", previous)

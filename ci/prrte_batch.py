@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Generate an ordered PRRTE batch and apply only its verified passing prefix."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+
+from apply_reconciled_pmix_state import ValidationError, fsync_directory, locked_state, read_regular_file
+from run_scheduled_prrte import PMIX, SHA, STATE, discover, execute_candidate, read_checkpoint, write_json
+
+SETUP = """set -euo pipefail
+module load miniforge3/23.11.0-0
+unset PYTHONPATH PYTHONHOME
+export PYTHONNOUSERSITE=1
+"""
+
+
+def generate(output, suite):
+    if not SHA.fullmatch(suite):
+        raise ValueError("invalid suite revision")
+    output.mkdir()
+    with locked_state(STATE):
+        baseline = read_checkpoint(STATE)
+    head, commits = discover(output / "discovery.git", baseline["prrte_commit"])
+    manifest = dict(baseline=baseline, suite=suite, head=head, commits=commits)
+    pipeline = render(manifest)
+    write_json(output / "manifest.json", manifest)
+    write_json(output / "pipeline.yml", pipeline)
+    print("Discovered {} PRRTE commits after {}".format(len(commits), baseline["prrte_commit"]))
+
+
+def render(manifest):
+    suite = manifest["suite"]
+    pipeline = {
+        "stages": ["test", "apply"],
+        "include": [{"project": "ci/resources/templates", "ref": "main", "file": ["/runners.yml"]}],
+        "variables": {"OLCF_SERVICE_ACCOUNT": "gen243_auser", "FF_GIT_URLS_WITHOUT_TOKENS": "1"},
+    }
+    jobs = []
+    for sha in manifest["commits"]:
+        name = "prrte-" + sha
+        jobs.append(name)
+        pipeline[name] = {
+            "stage": "test", "extends": ".frontier-shell-runner", "timeout": "2h",
+            "variables": {"RUNNER_SCRIPT_TIMEOUT": "1h50m", "RUNNER_AFTER_SCRIPT_TIMEOUT": "5m"},
+            "script": [SETUP + "python3 ci/prrte_batch.py test " + sha + " " + suite],
+            "after_script": ["python3 ci/cleanup_pmix_slurm_jobs.py"],
+            "artifacts": {"when": "always", "expire_in": "14 days", "paths": [
+                "ci-prrte-results/" + sha + ".json",
+                ".ci-work/$CI_JOB_ID/reframe/run-report.json",
+                ".ci-work/$CI_JOB_ID/reframe/run-console.log",
+                ".ci-work/$CI_JOB_ID/reframe/stage/**/rfm_build.*",
+                ".ci-work/$CI_JOB_ID/reframe/stage/**/rfm_job.*",
+                ".ci-work/$CI_JOB_ID/reframe/stage/**/prrte-source.env",
+                "ci-results/slurm-cleanup-$CI_JOB_ID.json",
+            ]},
+        }
+    payload = shlex.quote(json.dumps(manifest, separators=(",", ":")))
+    pipeline["apply-prrte-checkpoint"] = {
+        "stage": "apply", "extends": ".frontier-shell-runner", "when": "always",
+        "dependencies": jobs,
+        "script": ["python3 ci/prrte_batch.py apply " + payload],
+        "artifacts": {"when": "always", "expire_in": "14 days", "paths": ["prrte-batch-summary.json"]},
+    }
+    return pipeline
+
+
+def test_commit(sha, suite):
+    env = os.environ
+    if not SHA.fullmatch(sha) or not SHA.fullmatch(suite) or env["CI_COMMIT_SHA"] != suite:
+        raise ValueError("invalid PRRTE test identity")
+    output = Path("ci-prrte-results")
+    output.mkdir(exist_ok=True)
+    record = output / (sha + ".json")
+    if record.exists():
+        record.unlink()
+    root = Path(env["CI_PROJECT_DIR"]) / ".ci-work" / env["CI_JOB_ID"]
+    prefix = root / "reframe"
+    root.mkdir(parents=True)
+    check_env = dict(env, PMIX_JOB_ROOT=str(root), PMIX_RFM_PREFIX=str(prefix),
+                     PMIX_RFM_REPORT_FILE=str(prefix / "run-report.json"),
+                     PMIX_COMMIT=PMIX, PRRTE_COMMIT=sha, PRRTE_BRANCH="master")
+    try:
+        code = execute_candidate(["bash", "ci/run_exact_pmix_commit.sh"], check_env)
+    except subprocess.CalledProcessError as error:
+        code = error.returncode
+    write_json(record, dict(prrte_commit=sha, pmix_commit=PMIX, suite_commit=suite,
+                            job_id=env["CI_JOB_ID"], pipeline_id=env["CI_PIPELINE_ID"],
+                            exit_code=code))
+    return code if code >= 0 else 128 - code
+
+
+def apply(manifest, env, state=STATE, results=Path("ci-prrte-results"),
+          summary=Path("prrte-batch-summary.json")):
+    suite = manifest["suite"]
+    if suite != env["CI_COMMIT_SHA"] or not SHA.fullmatch(suite):
+        raise ValueError("PRRTE apply suite does not match discovery")
+    baseline = manifest["baseline"]
+    proposed = baseline
+    statuses = []
+    blocker = None
+    for sha in manifest["commits"]:
+        if not SHA.fullmatch(sha):
+            raise ValueError("invalid PRRTE commit in manifest")
+        try:
+            record = json.loads(read_regular_file(results / (sha + ".json")).decode())
+            valid = (
+                isinstance(record, dict) and record.get("prrte_commit") == sha
+                and record.get("pmix_commit") == PMIX and record.get("suite_commit") == suite
+                and record.get("pipeline_id") == env["CI_PIPELINE_ID"]
+                and re.fullmatch(r"[1-9][0-9]*", str(record.get("job_id")))
+                and type(record.get("exit_code")) is int
+            )
+        except (OSError, ValidationError, ValueError):
+            valid = False
+        status = ("passed" if record["exit_code"] == 0 else "failed") if valid else "incomplete"
+        statuses.append(dict(prrte_commit=sha, status=status))
+        if blocker is None:
+            if status == "passed":
+                proposed = dict(schema_version=1, pmix_commit=PMIX, prrte_commit=sha,
+                                suite_commit=suite, job_id=record["job_id"])
+            else:
+                blocker = sha
+    report = dict(pmix_commit=PMIX, suite_commit=suite, upstream_head=manifest["head"],
+                  previous=baseline["prrte_commit"], blocker=blocker, results=statuses,
+                  checkpoint=proposed["prrte_commit"])
+    with locked_state(state):
+        current = read_checkpoint(state)
+        if current != baseline:
+            report.update(status="stale", checkpoint=current["prrte_commit"])
+            write_json(summary, report)
+            print("PRRTE checkpoint changed after discovery", file=sys.stderr)
+            return 1
+        if proposed != baseline:
+            write_json(state, proposed)
+            fsync_directory(state.parent)
+    report["status"] = "blocked" if blocker else "passed" if statuses else "up_to_date"
+    write_json(summary, report)
+    print(json.dumps(report, indent=2))
+    return int(blocker is not None)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("generate", "test", "apply"))
+    parser.add_argument("value")
+    parser.add_argument("suite", nargs="?")
+    args = parser.parse_args()
+    if args.action == "generate":
+        generate(Path(args.value), os.environ["CI_COMMIT_SHA"])
+        return 0
+    if args.action == "test":
+        return test_commit(args.value, args.suite)
+    return apply(json.loads(args.value), os.environ)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

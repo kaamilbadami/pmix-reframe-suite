@@ -227,6 +227,7 @@ check(pull_push_jobs == [],
 
 prrte_schedule = parent["prrte-ci-scheduled"]
 check(prrte_schedule["rules"] == [
+    {"if": '$PRRTE_CI_MULTI_COMMIT == "1"', "when": "never"},
     {"if": '$CI_PIPELINE_SOURCE == "schedule" && $PRRTE_CI_SCHEDULE == "1"'},
     {"when": "never"},
 ], "PRRTE CI must require its own schedule flag")
