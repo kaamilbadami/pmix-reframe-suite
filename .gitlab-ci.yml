@@ -908,7 +908,21 @@ pmix-python-suite:
 
     - |
       decision_file=".ci-state/pmix-decision.env"
-      bash ci/should_run_pmix_suite.sh "$decision_file"
+      if [[ ${CI_PIPELINE_SOURCE:-} == web && ( ${PMIX_REPLAY_COMMIT+x} || ${PRRTE_REPLAY_COMMIT+x} ) ]]; then
+          if [[ ! ${PMIX_REPLAY_COMMIT:-} =~ ^[0-9a-f]{40}$ ||
+                ! ${PRRTE_REPLAY_COMMIT:-} =~ ^[0-9a-f]{40}$ ]]; then
+              printf '%s\n' 'Set both PMIX_REPLAY_COMMIT and PRRTE_REPLAY_COMMIT to full lowercase commit SHAs.' >&2
+              exit 2
+          fi
+          mkdir -p -- "$(dirname -- "$decision_file")"
+          printf 'PMIX_COMMIT=%s\nPMIX_RUN_SUITE=1\nPMIX_RUN_REASON=exact-replay\n' \
+              "$PMIX_REPLAY_COMMIT" > "$decision_file"
+          export PRRTE_BRANCH=master PRRTE_COMMIT="$PRRTE_REPLAY_COMMIT"
+          export PMIX_RFM_PREFIX="$CI_PROJECT_DIR/.ci-work/$CI_JOB_ID/reframe"
+          printf 'Exact replay PRRTE commit: %s\n' "$PRRTE_COMMIT"
+      else
+          bash ci/should_run_pmix_suite.sh "$decision_file"
+      fi
       source "$decision_file"
 
       if [[ "$PMIX_RUN_SUITE" == 0 ]]; then
@@ -980,6 +994,8 @@ pmix-python-suite:
     expire_in: 14 days
     paths:
       - ci-artifacts/
+      - .ci-work/$CI_JOB_ID/reframe/stage/**/PMIxPythonMappingPPRL3CacheTest/l3_topology_*
+      - .ci-work/$CI_JOB_ID/reframe/stage/**/PMIxPythonMappingPPRL3CacheTest/rfm_job.*
 
 # One-time recovery for seven verified leftovers from timed-out CI job 239019.
 cleanup-pmix-leftovers-239019:
