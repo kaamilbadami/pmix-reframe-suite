@@ -249,11 +249,9 @@ grep -Fq 'project: ci/resources/templates' "$multiple_output" &&
     fail 'not every job extends the Frontier runner'
 [[ $(grep -Fc 'timeout: 6h' "$multiple_output") == 3 ]] ||
     fail 'not every job uses the current timeout'
-if grep -Eq '^[[:space:]]*(resource_group|parallel):' "$multiple_output" ||
-   grep -Eqi 'concurrency[-_ ]?lane|semaphore' "$multiple_output"; then
-    fail 'generated jobs retain an artificial concurrency cap'
-fi
-pass 'runner include, base, and timeout are preserved without a concurrency cap'
+[[ $(grep -Fxc '  resource_group: pmix-python-suite-frontier' "$multiple_output") -eq 3 ]] ||
+    fail 'generated test jobs do not share the Frontier resource group'
+pass 'generated test jobs share the Frontier resource group'
 
 for expected in \
     'export PMIX_JOB_ROOT="${CI_PROJECT_DIR}/.ci-work/${CI_JOB_ID}"' \
@@ -351,6 +349,7 @@ bash ci/run_exact_pmix_commit.sh
 expected_multiple = dict(header)
 for sha in (lower_sha, upper_sha, third_sha):
     expected_multiple[f"pmix-{sha}"] = {
+        "resource_group": "pmix-python-suite-frontier",
         "stage": "test",
         "extends": [".frontier-shell-runner"],
         "timeout": "6h",
@@ -418,7 +417,7 @@ for document in (multiple, failure):
         if name.startswith("pmix-")
     }
     assert jobs
-    assert all("resource_group" not in job for job in jobs.values())
+    assert all(job["resource_group"] == "pmix-python-suite-frontier" for job in jobs.values())
     assert all("parallel" not in job for job in jobs.values())
 PY
 else
