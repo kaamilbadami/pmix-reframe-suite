@@ -47,6 +47,7 @@ def render(manifest):
         jobs.append(name)
         pipeline[name] = {
             "stage": "test", "extends": ".frontier-shell-runner", "timeout": "2h",
+            "resource_group": "pmix-python-suite-frontier",
             "variables": {"RUNNER_SCRIPT_TIMEOUT": "1h50m", "RUNNER_AFTER_SCRIPT_TIMEOUT": "5m"},
             "script": [SETUP + "python3 ci/prrte_batch.py test " + sha + " " + suite],
             "after_script": ["python3 ci/cleanup_pmix_slurm_jobs.py"],
