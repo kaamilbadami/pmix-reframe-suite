@@ -39,6 +39,7 @@ no-untested-pmix-commits:
 COMMIT_JOB = """\
 pmix-__SHA__:
   stage: test
+  resource_group: pmix-python-suite-frontier
   extends:
     - .frontier-shell-runner
   timeout: 6h
@@ -99,6 +100,7 @@ pmix-__SHA__:
 FAILED_COMMIT_JOB = """\
 pmix-__SHA__:
   stage: test
+  resource_group: pmix-python-suite-frontier
   extends:
     - .frontier-shell-runner
   timeout: 6h
