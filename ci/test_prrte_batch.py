@@ -34,6 +34,8 @@ class BatchTest(unittest.TestCase):
         self.assertEqual(pipeline["apply-prrte-checkpoint"]["dependencies"], jobs)
         self.assertEqual(pipeline["apply-prrte-checkpoint"]["when"], "always")
         self.assertTrue(all(pipeline[job]["stage"] == "test" for job in jobs))
+        for job in jobs:
+            self.assertEqual(pipeline[job]["resource_group"], "pmix-python-suite-frontier")
 
     def test_middle_failure_keeps_first_pass(self):
         self.result(self.first, 0)
