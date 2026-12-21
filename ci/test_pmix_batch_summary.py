@@ -8,7 +8,7 @@ import yaml
 import collect_pmix_child_results as collector
 import reconcile_pmix_results as reconciler
 import apply_reconciled_pmix_state as updater
-from pmix_batch_summary import batch_summary
+from pmix_batch_summary import audit_job_overlap, batch_summary
 from pmix_result_summary import eastern_time, age_text
 from datetime import datetime, timezone
 
@@ -32,6 +32,19 @@ class BatchSummaryTests(unittest.TestCase):
                           web_url='https://gitlab.example/project/-/jobs/' + str(i))
                      for i, sha in enumerate((A, B, C), 1)]
         self.index()
+
+    def test_commit_job_timing_audit(self):
+        a, b = self.jobs[:2]
+        a.update(started_at='2026-11-13T11:00:00Z')
+        b.update(started_at='2026-11-13T12:00:00Z',
+                 finished_at='2026-11-13T13:00:00Z')
+        jobs = {A: a, B: b}
+        self.assertEqual(audit_job_overlap([A], jobs)['status'], 'not_exercised')
+        self.assertEqual(audit_job_overlap([A, B, C], jobs)['status'], 'inconclusive')
+        self.assertEqual(audit_job_overlap([A, B], jobs)['status'], 'no_overlap_observed')
+        b['started_at'] = '2026-11-13T11:59:59Z'
+        self.assertEqual(audit_job_overlap([A, B], jobs),
+                         dict(status='overlap_detected', job_ids=[1, 2]))
 
     def state(self, path, sha):
         path.write_text('PMIX_COMMIT={}\nSUITE_COMMIT={}\nLAST_SUCCESS_EPOCH=1\n'.format(sha, SUITE))
