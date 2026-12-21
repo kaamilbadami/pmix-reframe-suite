@@ -101,6 +101,30 @@ def latest_tested_batch(items, jobs, index, record=None, final=False):
         return selected
 
 
+def audit_job_overlap(commits, jobs):
+    intervals = []
+    for commit in commits:
+        job = jobs.get(commit, {})
+        start = parse_timestamp(job.get('started_at'))
+        finish = parse_timestamp(job.get('finished_at'))
+        if start is not None and finish is not None and start <= finish:
+            intervals.append((start, finish, job['id']))
+    intervals.sort()
+    latest = None
+    for start, finish, job_id in intervals:
+        if latest is not None and start < latest[0] and start < finish:
+            return dict(status='overlap_detected', job_ids=[latest[1], job_id])
+        if start < finish and (latest is None or finish > latest[0]):
+            latest = (finish, job_id)
+    if len(commits) < 2:
+        status = 'not_exercised'
+    elif len(intervals) != len(commits) or any(start == finish for start, finish, _ in intervals):
+        status = 'inconclusive'
+    else:
+        status = 'no_overlap_observed'
+    return dict(status=status, job_ids=[job_id for _, _, job_id in intervals])
+
+
 def batch_summary(collection, baseline, commits_file, suite, output,
                   saved_state=None, apply_exit_code=None, now=None, tested_batch_record=None):
     now = now or datetime.now(timezone.utc)
@@ -215,7 +239,9 @@ def batch_summary(collection, baseline, commits_file, suite, output,
         good_at, good_age = None, None
     tested_batch = latest_tested_batch(items, jobs, index, tested_batch_record,
                                        final=apply_exit_code is not None)
+    overlap = audit_job_overlap(commits, jobs)
     data = dict(schema_version=2, status=status, suite_commit=suite,
+                commit_job_overlap=overlap,
                 latest_tested_batch=tested_batch,
                 generated_at=now.isoformat(), last_known_good_recorded_at=good_at,
                 last_known_good_age_seconds=good_age,
@@ -260,6 +286,16 @@ def batch_summary(collection, baseline, commits_file, suite, output,
                      eastern_time(latest['tested_at']) if latest else 'Unknown'))
         if index.get('pipeline_url'):
             rows.append(('Pipeline', index['pipeline_url']))
+    overlap_labels = dict(
+        not_exercised='Not exercised (fewer than two commit jobs)',
+        inconclusive='Inconclusive (missing or unusable job timings)',
+        no_overlap_observed='No overlap observed',
+        overlap_detected='Overlap detected',
+    )
+    overlap_label = overlap_labels[overlap['status']]
+    if overlap['job_ids']:
+        overlap_label += ' (jobs {})'.format(', '.join(map(str, overlap['job_ids'])))
+    rows.append(('Commit-job timing audit (this batch)', overlap_label))
     if first:
         rows += [('First blocker', first['commit']), ('Reason', first['reason'])]
     text = 'OpenPMIx testing status\n\n' + '\n'.join(
