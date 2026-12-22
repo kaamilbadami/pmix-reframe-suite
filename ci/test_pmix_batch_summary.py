@@ -374,6 +374,27 @@ class BatchSummaryTests(unittest.TestCase):
         self.assertEqual(data['new_commits'], 0)
         self.assertEqual(data['commits_in_batch'], 1)
 
+    def test_final_report_shows_confirmed_prrte_pin_promotion(self):
+        self.empty_current_batch()
+        snapshot = self.root / 'prrte-pin.json'
+        snapshot.write_text(json.dumps(dict(prrte_commit=PRRTE)))
+        decision = self.root / 'prrte-pin-update.json'
+        decision.write_text(json.dumps(dict(status='promoted', prrte_commit=A)))
+        data = batch_summary(self.collection, self.baseline, self.commits, SUITE,
+                             self.output, self.baseline, 0, prrte_pin_snapshot=snapshot,
+                             prrte_pin_update=decision)
+        text = (self.output / 'latest-summary.txt').read_text()
+        self.assertIn('PRRTE pin: ' + A, text)
+        self.assertIn('PRRTE pin advanced from ' + PRRTE, text)
+        self.assertEqual(data['prrte_pin']['current'], A)
+        decision.unlink()
+        batch_summary(self.collection, self.baseline, self.commits, SUITE,
+                      self.output, self.baseline, 1, prrte_pin_snapshot=snapshot,
+                      prrte_pin_update=decision)
+        text = (self.output / 'latest-summary.txt').read_text()
+        self.assertIn('PRRTE pin at batch start: ' + PRRTE, text)
+        self.assertNotIn('PRRTE pin advanced from', text)
+
     def test_apply_publishes_final_report_after_application(self):
         config = yaml.safe_load((ROOT / '.gitlab-ci.yml').read_text())
         job = config['apply-pmix-reconciled-state-scheduled']
