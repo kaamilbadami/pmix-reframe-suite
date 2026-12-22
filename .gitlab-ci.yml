@@ -602,6 +602,7 @@ apply-pmix-reconciled-state-scheduled:
           saved_options=(--saved-state "$saved_state")
       fi
       pin_status=0
+      rm -f -- ci-scheduled/prrte-pin-update.json
       if (( apply_status == 0 && snapshot_status == 0 )) &&
          [[ -f ci-scheduled/prrte-pin.json ]]; then
           python3 ci/prrte_pin.py \
@@ -620,6 +621,8 @@ apply-pmix-reconciled-state-scheduled:
           --suite-commit "$CI_COMMIT_SHA" \
           --apply-exit-code "$apply_status" "${saved_options[@]}" \
           --tested-batch-record "${PMIX_SCHEDULED_STATE_FILE:-$PMIX_AUTHORITATIVE_STATE_FILE}.last-tested-batch.json" \
+          --prrte-pin-snapshot ci-scheduled/prrte-pin.json \
+          --prrte-pin-update ci-scheduled/prrte-pin-update.json \
           --output ci-scheduled/report || report_status=$?
       (( apply_status == 0 )) || exit "$apply_status"
       (( snapshot_status == 0 )) || exit "$snapshot_status"
