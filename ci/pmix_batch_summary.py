@@ -102,7 +102,8 @@ def latest_tested_batch(items, jobs, index, record=None, final=False):
 
 
 def batch_summary(collection, baseline, commits_file, suite, output,
-                  saved_state=None, apply_exit_code=None, now=None, tested_batch_record=None):
+                  saved_state=None, apply_exit_code=None, now=None, tested_batch_record=None,
+                  prrte_pin_snapshot=None, prrte_pin_update=None):
     now = now or datetime.now(timezone.utc)
     if not SHA.fullmatch(suite):
         raise ValueError('invalid suite revision')
@@ -228,6 +229,26 @@ def batch_summary(collection, baseline, commits_file, suite, output,
                 first_blocker=first, boundary_attempt=boundary_attempt,
                 latest_attempt=latest, pipeline_url=index.get('pipeline_url'), items=items,
                 last_commit=last_commit)
+    # Pin decisions are written by Apply after successful checkpoint validation.
+    # Use the snapshot only as a batch-start value when promotion is unconfirmed.
+    pin = None
+    if prrte_pin_snapshot is not None and prrte_pin_snapshot.exists():
+        try:
+            snapshot = read_json(prrte_pin_snapshot)
+        except (OSError, ValueError):
+            snapshot = None
+        if isinstance(snapshot, dict) and SHA.fullmatch(str(snapshot.get('prrte_commit', ''))):
+            pin = dict(previous=snapshot['prrte_commit'], current=None)
+            if prrte_pin_update is not None and prrte_pin_update.exists():
+                try:
+                    decision = read_json(prrte_pin_update)
+                except (OSError, ValueError):
+                    decision = None
+                if (isinstance(decision, dict) and decision.get('status') in ('unchanged', 'promoted')
+                        and SHA.fullmatch(str(decision.get('prrte_commit', '')))):
+                    pin['current'] = decision['prrte_commit']
+    if pin:
+        data['prrte_pin'] = pin
     output.mkdir(parents=True, exist_ok=True)
     atomic_write(output / 'latest-summary.json', (json.dumps(data, indent=2) + '\n').encode())
     labels = dict(blocked='Blocked', complete='All tested commits passed',
@@ -278,6 +299,13 @@ def batch_summary(collection, baseline, commits_file, suite, output,
     if good_age is not None:
         recorded += ' ({})'.format(age_text(good_age))
     text += '\nLast known good commit:\n{}\nCheckpoint saved: {}\n'.format(saved, recorded)
+    if pin:
+        if pin['current']:
+            text += 'PRRTE pin: {}\n'.format(pin['current'])
+            if pin['current'] != pin['previous']:
+                text += 'PRRTE pin advanced from {}\n'.format(pin['previous'])
+        else:
+            text += 'PRRTE pin at batch start: {}\n'.format(pin['previous'])
     if first and any(item['category'] == 'passed' for item in items[prefix + 1:]):
         text += '\nLater passing commits do not advance the last-known-good commit past this blocker.\n'
     if update == 'pending':
@@ -314,10 +342,13 @@ def main():
     parser.add_argument('--saved-state', type=Path)
     parser.add_argument('--apply-exit-code', type=int)
     parser.add_argument('--tested-batch-record', type=Path)
+    parser.add_argument('--prrte-pin-snapshot', type=Path)
+    parser.add_argument('--prrte-pin-update', type=Path)
     args = parser.parse_args()
     batch_summary(args.collection, args.baseline, args.commits, args.suite_commit,
                   args.output, args.saved_state, args.apply_exit_code,
-                  tested_batch_record=args.tested_batch_record)
+                  tested_batch_record=args.tested_batch_record,
+                  prrte_pin_snapshot=args.prrte_pin_snapshot, prrte_pin_update=args.prrte_pin_update)
 
 
 if __name__ == '__main__':
