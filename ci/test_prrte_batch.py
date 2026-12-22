@@ -17,7 +17,8 @@ class BatchTest(unittest.TestCase):
         self.state = self.root / "state.json"
         self.summary = self.root / "summary.json"
         self.first, self.middle, self.last = [letter * 40 for letter in "abc"]
-        self.env = dict(CI_COMMIT_SHA="d" * 40, CI_PIPELINE_ID="101")
+        self.env = dict(CI_COMMIT_SHA="d" * 40, CI_PIPELINE_ID="101",
+                        CI_PIPELINE_URL="https://gitlab.example/project/-/pipelines/101")
         self.candidate = "e" * 40
         self.manifest = dict(baseline=BASELINE, suite=self.env["CI_COMMIT_SHA"],
                              head=self.last, commits=[self.first, self.middle, self.last],
@@ -26,7 +27,8 @@ class BatchTest(unittest.TestCase):
     def result(self, sha, code, pipeline="101", pmix=PMIX, policy=None):
         write_json(self.root / (sha + ".json"), dict(
             prrte_commit=sha, pmix_commit=pmix, suite_commit=self.env["CI_COMMIT_SHA"],
-            job_id="102", pipeline_id=pipeline, exit_code=code, pmix_policy=policy))
+            job_id="102", pipeline_id=pipeline, exit_code=code, pmix_policy=policy,
+            finished_at="2026-12-22T17:00:00Z"))
 
     def fallback_result(self, sha, code=0):
         self.result(sha, code, pmix=self.candidate, policy=dict(
@@ -69,6 +71,40 @@ class BatchTest(unittest.TestCase):
             self.result(sha, 0)
         self.assertEqual(self.apply(), 0)
         self.assertEqual(json.loads(self.state.read_text())["prrte_commit"], self.last)
+
+    def test_report_preserves_latest_tested_batch_on_empty_schedule(self):
+        for sha in self.manifest["commits"]:
+            self.fallback_result(sha)
+        self.assertEqual(self.apply(), 0)
+        report = (self.root / "latest-summary.txt").read_text()
+        self.assertIn("Result: All 3 commits passed", report)
+        self.assertIn("Tests finished: 12/22/26 12:00 PM EST", report)
+        self.assertIn("Checkpoint saved:", report)
+        self.assertIn("Report generated:", report)
+        self.assertIn("OpenPMIx pin advanced from " + PMIX, report)
+        original = self.state.read_bytes()
+        history = self.state.with_suffix(".last-tested-batch.json")
+        history_before = history.read_bytes()
+        self.manifest.update(baseline=read_checkpoint(self.state), commits=[],
+                             upstream_committed_at="2026-12-21T21:20:00Z")
+        self.env.update(CI_PIPELINE_ID="102",
+                        CI_PIPELINE_URL="https://gitlab.example/project/-/pipelines/102")
+        self.assertEqual(self.apply(), 0)
+        report = (self.root / "latest-summary.txt").read_text()
+        self.assertIn("Result: No new commits to test since 12/21/26 4:20 PM EST.", report)
+        self.assertIn("Most recent tested batch: 3 commits passed", report)
+        self.assertIn("Pipeline: https://gitlab.example/project/-/pipelines/101", report)
+        self.assertNotIn("pipelines/102", report)
+        self.assertNotIn("OpenPMIx pin advanced from", report)
+        self.assertEqual(self.state.read_bytes(), original)
+        self.assertEqual(history.read_bytes(), history_before)
+
+    def test_build_only_failure_does_not_claim_runtime_testing(self):
+        self.result(self.first, 1)
+        self.assertEqual(self.apply(), 1)
+        report = (self.root / "latest-summary.txt").read_text()
+        self.assertIn("Attempt finished: 12/22/26 12:00 PM EST", report)
+        self.assertFalse(self.state.with_suffix(".last-tested-batch.json").exists())
 
     def test_concurrent_advance_is_preserved(self):
         write_json(self.state, dict(BASELINE, prrte_commit=self.last))
