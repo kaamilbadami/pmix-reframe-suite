@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Generate an ordered PRRTE batch and apply only its verified passing prefix."""
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
 
 from apply_reconciled_pmix_state import ValidationError, fsync_directory, locked_state, read_regular_file
 from collect_pmix_child_results import atomic_write
+from pmix_batch_summary import valid_tested_batch
+from pmix_result_summary import age_text, counts, eastern_time, parse_timestamp, runtime_outcomes
 from run_scheduled_prrte import SHA, STATE, discover, read_checkpoint, resolve_pmix_master, test_pair, write_json
 
 SETUP = """set -euo pipefail
@@ -27,8 +31,12 @@ def generate(output, suite):
         baseline = read_checkpoint(STATE)
     head, commits = discover(output / "discovery.git", baseline["prrte_commit"])
     candidate = resolve_pmix_master() if commits else None
+    epoch = subprocess.check_output(
+        ["git", "-C", str(output / "discovery.git"), "show", "-s", "--format=%ct", head],
+        universal_newlines=True, timeout=60).strip()
+    head_time = datetime.fromtimestamp(int(epoch), timezone.utc).isoformat()
     manifest = dict(baseline=baseline, suite=suite, head=head, commits=commits,
-                    pmix_candidate=candidate)
+                    pmix_candidate=candidate, upstream_committed_at=head_time)
     pipeline = render(manifest)
     write_json(output / "manifest.json", manifest)
     write_json(output / "pipeline.yml", pipeline)
@@ -97,37 +105,117 @@ def test_commit(sha, suite, pinned, candidate):
     actual = policy["attempts"][-1]["pmix_commit"]
     write_json(record, dict(prrte_commit=sha, pmix_commit=actual, suite_commit=suite,
                             job_id=env["CI_JOB_ID"], pipeline_id=env["CI_PIPELINE_ID"],
-                            exit_code=code, pmix_policy=policy))
+                            exit_code=code, pmix_policy=policy,
+                            checks=counts(runtime_outcomes(root)),
+                            finished_at=datetime.now(timezone.utc).isoformat()))
     return code if code >= 0 else 128 - code
 
 
-def publish_report(summary, report, pipeline_url):
+def count_label(values, count):
+    if values["passed"] == count and not values["failed"] and not values["incomplete"]:
+        return "{} commit{} passed".format(count, "" if count == 1 else "s")
+    return "{passed} passed / {failed} failed / {incomplete} incomplete".format(**values)
+
+
+def commit_counts(results):
+    return {status: sum(item["status"] == status for item in results)
+            for status in ("passed", "failed", "incomplete")}
+
+
+def save_latest_batch(state, report, env):
+    """Called under the checkpoint lock; retain the newest tested batch."""
+    path = state.with_suffix(".last-tested-batch.json")
+    tested = [item for item in report["results"] if item["runtime_observed"]]
+    previous = None
+    if path.exists():
+        try:
+            previous = json.loads(read_regular_file(path).decode())
+            values = previous.get("commit_counts", {}) if isinstance(previous, dict) else {}
+            if not (valid_tested_batch(previous) and isinstance(values, dict)
+                    and all(type(values.get(key)) is int and values[key] >= 0
+                            for key in ("passed", "failed", "incomplete"))
+                    and sum(values[key] for key in ("passed", "failed", "incomplete")) == previous["commits_tested"]):
+                raise ValueError("invalid saved PRRTE latest-tested-batch metadata")
+        except (OSError, ValidationError, ValueError, TypeError):
+            print("warning: PRRTE latest-tested-batch metadata unavailable", file=sys.stderr)
+            previous = None
+    if not tested:
+        return previous
+    times = [parse_timestamp(item["finished_at"]) for item in tested]
+    times = [value for value in times if value is not None]
+    candidate = dict(schema_version=1, pipeline_id=int(env["CI_PIPELINE_ID"]),
+                     pipeline_url=env.get("CI_PIPELINE_URL"), commits_tested=len(tested),
+                     finished_at=max(times).isoformat() if times else None,
+                     commit_counts=commit_counts(tested))
+    if not valid_tested_batch(candidate):
+        return previous
+    if previous and previous["pipeline_id"] > candidate["pipeline_id"]:
+        return previous
+    write_json(path, candidate)
+    return candidate
+
+
+def publish_report(summary, report, env, state):
+    # Checkpoint mtime records the last atomic write, including legacy checkpoints.
+    now = datetime.now(timezone.utc)
+    good_time = datetime.fromtimestamp(state.stat().st_mtime, timezone.utc) if state.exists() else None
+    good_age = (now - good_time).total_seconds() if good_time is not None else None
+    good_at = good_time.isoformat() if good_time is not None else None
+    tested_batch = save_latest_batch(state, report, env)
+    pipeline_url = env.get("CI_PIPELINE_URL")
     results = report["results"]
-    counts = {status: sum(item["status"] == status for item in results)
-              for status in ("passed", "failed", "incomplete")}
+    totals = commit_counts(results)
+    report.update(generated_at=now.isoformat(), last_known_good_recorded_at=good_at,
+                  last_known_good_age_seconds=good_age, latest_tested_batch=tested_batch,
+                  commit_counts=totals, pipeline_url=pipeline_url)
     labels = {"up_to_date": "No new commits to test.",
               "passed": "All tested commits passed",
               "blocked": "Blocked",
               "stale": "Checkpoint changed after discovery"}
-    lines = ["PRRTE testing status", "", "Result: " + labels[report["status"]]]
+    result_label = labels[report["status"]]
+    if report["status"] == "passed":
+        result_label = count_label(totals, len(results))
+        if len(results) > 1:
+            result_label = "All " + result_label
+    elif report["status"] == "up_to_date" and report["upstream_head"] == report["checkpoint"]:
+        head_time = report.get("upstream_committed_at")
+        if parse_timestamp(head_time) is not None:
+            result_label = "No new commits to test since {}.".format(eastern_time(head_time))
+    lines = ["PRRTE testing status", "", "Result: " + result_label]
     if results:
-        lines.append("Commits: {passed} passed / {failed} failed / {incomplete} incomplete".format(**counts))
+        if totals["failed"] or totals["incomplete"]:
+            lines.append("Commits: " + count_label(totals, len(results)))
+        times = [parse_timestamp(item["finished_at"]) for item in results]
+        times = [value for value in times if value is not None]
+        label = "Tests finished" if any(item["runtime_observed"] for item in results) else "Attempt finished"
+        lines.append("{}: {}".format(label, eastern_time(max(times).isoformat() if times else None)))
+        if pipeline_url:
+            lines.append("Pipeline: " + pipeline_url)
     else:
         lines += ["", "No tests ran during this check."]
-    if pipeline_url:
-        lines.append("Pipeline: " + pipeline_url)
     if report["blocker"]:
         lines.append("First blocker: " + report["blocker"])
-    if report.get("previous_pmix_commit") != report["pmix_commit"]:
-        lines.append("OpenPMIx pin advanced from " + report["previous_pmix_commit"])
+    if tested_batch and (not results or tested_batch["pipeline_url"] != pipeline_url):
+        lines += ["", "Most recent tested batch: " + count_label(
+            tested_batch["commit_counts"], tested_batch["commits_tested"]),
+            "Tests finished: " + eastern_time(tested_batch.get("finished_at")),
+            "Pipeline: " + tested_batch["pipeline_url"]]
+    elif not tested_batch and not results:
+        lines += ["", "Most recent tested batch: Not recorded yet."]
+    recorded = eastern_time(good_at)
+    if good_age is not None:
+        recorded += " ({})".format(age_text(good_age))
     lines += ["", "Last known good commit:", report["checkpoint"],
-              "OpenPMIx pin: " + report["pmix_commit"]]
+              "Checkpoint saved: " + recorded, "OpenPMIx pin: " + report["pmix_commit"]]
+    if report["status"] != "stale" and report["previous_pmix_commit"] != report["pmix_commit"]:
+        lines.append("OpenPMIx pin advanced from " + report["previous_pmix_commit"])
     affected = [item for item in results if item["status"] != "passed"]
     if affected:
         lines += ["", "Failed or incomplete commits"]
         lines += ["{}: {}{}".format(item["prrte_commit"], item["status"],
                                    " (" + item["reason"] + ")" if item.get("reason") else "")
                   for item in affected]
+    lines += ["", "Report generated: " + eastern_time(now.isoformat())]
     write_json(summary, report)
     atomic_write(summary.with_name("latest-summary.txt"), ("\n".join(lines) + "\n").encode())
 
@@ -168,7 +256,14 @@ def apply(manifest, env, state=STATE, results=Path("ci-prrte-results"),
         except (OSError, ValidationError, ValueError, TypeError, AttributeError, KeyError):
             valid = False
         status = ("passed" if record["exit_code"] == 0 else "failed") if valid else "incomplete"
-        item = dict(prrte_commit=sha, status=status, pmix_commit=record["pmix_commit"] if valid else None)
+        checks = record.get("checks") if valid else None
+        observed = valid and (record["exit_code"] == 0 or (
+            isinstance(checks, dict) and all(type(checks.get(key)) is int and checks[key] >= 0
+                                            for key in ("passed", "failed", "incomplete"))
+            and sum(checks[key] for key in ("passed", "failed", "incomplete")) == 11 and checks["passed"] + checks["failed"] > 0))
+        item = dict(prrte_commit=sha, status=status, pmix_commit=record["pmix_commit"] if valid else None,
+                    finished_at=record.get("finished_at") if valid else None,
+                    runtime_observed=bool(observed))
         if (blocker is None and status == "passed" and proposed["pmix_commit"] != pinned
                 and record["pmix_commit"] == pinned):
             status = "incomplete"
@@ -182,20 +277,21 @@ def apply(manifest, env, state=STATE, results=Path("ci-prrte-results"),
                 blocker = sha
     report = dict(pmix_commit=proposed["pmix_commit"], previous_pmix_commit=pinned,
                   pmix_candidate=candidate, suite_commit=suite, upstream_head=manifest["head"],
+                  upstream_committed_at=manifest.get("upstream_committed_at"),
                   previous=baseline["prrte_commit"], blocker=blocker, results=statuses,
                   checkpoint=proposed["prrte_commit"])
     with locked_state(state):
         current = read_checkpoint(state)
         if current != baseline:
             report.update(status="stale", checkpoint=current["prrte_commit"], pmix_commit=current["pmix_commit"])
-            publish_report(summary, report, env.get("CI_PIPELINE_URL"))
+            publish_report(summary, report, env, state)
             print("PRRTE checkpoint changed after discovery", file=sys.stderr)
             return 1
         if proposed != baseline:
             write_json(state, proposed)
             fsync_directory(state.parent)
-    report["status"] = "blocked" if blocker else "passed" if statuses else "up_to_date"
-    publish_report(summary, report, env.get("CI_PIPELINE_URL"))
+        report["status"] = "blocked" if blocker else "passed" if statuses else "up_to_date"
+        publish_report(summary, report, env, state)
     print(json.dumps(report, indent=2))
     return int(blocker is not None)
 
