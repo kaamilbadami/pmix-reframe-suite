@@ -432,6 +432,8 @@ try:
         raise SystemExit("topology completion handler registration failed")
 
     # First launch one process per node to discover all L3-cache domains.
+    # Use bash builtin reads and sampled progress to avoid per-file child
+    # processes and repeated shared-filesystem logging on the compute node.
     # Diagnostics are best-effort: the EXIT trap preserves the topology
     # command's status even if it cannot write the status artifact.
     topology_command = (
@@ -508,28 +510,33 @@ try:
         '} > "$context"; '
         '{ '
         'scan_read_status=0; '
+        'scan_files=0; '
         'mark cache-scan-start; '
         'for level_file in '
         '/sys/devices/system/cpu/cpu[0-9]*/cache/index*/level; '
         'do '
         '    [ -r "$level_file" ] || continue; '
-        '    mark read-level "$level_file"; '
-        '    if ! level=$(cat "$level_file"); '
+        '    scan_files=$((scan_files + 1)); '
+        '    if (( scan_files == 1 || scan_files % 16 == 0 )); then '
+        '        mark cache-scan-progress "$level_file"; '
+        '    fi; '
+        '    if ! IFS= read -r level < "$level_file"; '
         '    then '
+        '        mark read-error "$level_file"; '
         '        scan_read_status=1; '
         '        continue; '
         '    fi; '
         '    [ "$level" = "3" ] || continue; '
         '    cache_dir=${level_file%/level}; '
-        '    mark read-cache-id "$cache_dir/id"; '
-        '    if ! cache_id=$(cat "$cache_dir/id"); '
+        '    if ! IFS= read -r cache_id < "$cache_dir/id"; '
         '    then '
+        '        mark read-error "$cache_dir/id"; '
         '        scan_read_status=1; '
         '        continue; '
         '    fi; '
-        '    mark read-shared-cpus "$cache_dir/shared_cpu_list"; '
-        '    if ! shared=$(cat "$cache_dir/shared_cpu_list"); '
+        '    if ! IFS= read -r shared < "$cache_dir/shared_cpu_list"; '
         '    then '
+        '        mark read-error "$cache_dir/shared_cpu_list"; '
         '        scan_read_status=1; '
         '        continue; '
         '    fi; '
